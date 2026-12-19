@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+# ciaj-tools: install and maintain the CIAJ MCP server + thin skill across
+# Claude Code, Codex and OpenCode. Keeps secrets out of argv/logs where the
+# client supports it, writes client configs with user-only permissions, and
+# verifies the live MCP endpoints with tools/list.
+set -euo pipefail
+
+DEFAULT_SCOPES="mcp:access mcp:write backtest:read backtest:write analytics:read strategy:read strategy:write research:write"
+DEFAULT_LOCAL_URL="http://localhost:9227/mcp"
+DEFAULT_KEY_FILE="${CIAJ_TOOLS_KEY_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/ciaj-tools/api-key}"
+
+usage() {
+  cat <<'USAGE'
+Usage: ciaj-tools <command> [options]
+
+Commands:
+  install              Register CIAJ MCP in every installed client and install
+                       the thin ciaj skill.
+  rotate               Update credentials/config in every client (same as
+                       install; intended for API key rotation).
+  doctor               Verify registrations, skill files and tools/list.
+  uninstall            Remove CIAJ MCP registrations and the thin skill.
+  login                Log in to a CIAJ server, create a scoped API key, save
+                       it 0600, then install it into every installed client.
+
+Options:
+  --local              Local development: use http://localhost:9227/mcp with
+                       no auth header (requires the API's CIAJ_DEV_AUTH=true).
+  --url URL            Full MCP endpoint URL (default: local URL, or derive
+                       from --server).
+  --server URL         CIAJ base URL, e.g. https://ciaj.example.com; /mcp is
+                       appended for MCP and /api/v1 for login.
+  --key-file PATH      Read API key from PATH (default env CIAJ_API_KEY, then
+                       ~/.config/ciaj-tools/api-key; prompts on a TTY if absent).
+  --client LIST        Comma-separated subset: claude,codex,opencode (default all).
+  --email EMAIL        Login email for `login`.
+  --password-stdin     Read the login password from stdin (otherwise prompt).
+  --key-name NAME      Name for the API key created by `login` (default ciaj-tools).
+  --no-skill           Skip copying the thin skill.
+  --no-install         With `login`: only create/save the key, do not install.
+  --keep-key           With `uninstall`: keep the saved key file.
+  -h, --help           Show this help.
+USAGE
+}
+
+die() { echo "ciaj-tools: $*" >&2; exit 1; }
+info() { echo "• $*"; }
+ok() { echo "✓ $*"; }
+warn() { echo "! $*" >&2; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+SKILL_FILE=""
+find_skill() {
+  local c
+  for c in \
+    "${CIAJ_TOOLS_SKILL_FILE:-}" \
+    "$SCRIPT_DIR/skills/ciaj/SKILL.md" \
+    "$SCRIPT_DIR/../share/ciaj-tools/skills/ciaj/SKILL.md" \
+    "${XDG_DATA_HOME:-$HOME/.local/share}/ciaj-tools/skills/ciaj/SKILL.md" \
+    "$SCRIPT_DIR/SKILL.md"; do
+    if [ -n "$c" ] && [ -f "$c" ]; then SKILL_FILE="$c"; return 0; fi
+  done
+  return 1
+}
+
+json_helper_py() {
+  python3 - "$@" <<'PY'
+import json, os, sys
+cmd, path, name = sys.argv[1], sys.argv[2], sys.argv[3]
+url = sys.argv[4] if len(sys.argv) > 4 else ""
+header = sys.argv[5] if len(sys.argv) > 5 else ""
+data = {}
+if os.path.exists(path) and os.path.getsize(path) > 0:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+if not isinstance(data, dict):
+    raise SystemExit("opencode config is not a JSON object")
+mcp = data.get("mcp")
+if not isinstance(mcp, dict):
+    mcp = {}
+    data["mcp"] = mcp
+# OpenCode 2.x uses mcp.servers; tolerate old direct mcp map too.
+servers = mcp.get("servers")
+if not isinstance(servers, dict):
+    # If the old direct shape is present, preserve other keys by wrapping them.
+    legacy = {k: v for k, v in mcp.items() if k != "servers"}
+    servers = legacy
+    mcp.clear()
+    mcp["servers"] = servers
+if cmd == "remove":
+    servers.pop(name, None)
+elif cmd == "check":
+    sys.exit(0 if name in servers else 1)
+elif cmd == "set":
+    entry = {"type": "remote", "url": url}
+    if header:
+        entry["headers"] = {"Authorization": header}
+    servers[name] = entry
+else:
+    raise SystemExit("unknown json command")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+json_helper_node() {
+  node - "$@" <<'JS'
+const fs = require("fs"), path = require("path");
+const [cmd, file, name, url = "", header = ""] = process.argv.slice(2);
+let data = {};
+if (fs.existsSync(file) && fs.statSync(file).size > 0) data = JSON.parse(fs.readFileSync(file, "utf8"));
+if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("opencode config is not an object");
+let mcp = (data.mcp && typeof data.mcp === "object" && !Array.isArray(data.mcp)) ? data.mcp : {};
+data.mcp = mcp;
+let servers = (mcp.servers && typeof mcp.servers === "object" && !Array.isArray(mcp.servers)) ? mcp.servers : null;
+if (!servers) {
+  servers = {};
+  for (const k of Object.keys(mcp)) if (k !== "servers") { servers[k] = mcp[k]; delete mcp[k]; }
+  mcp.servers = servers;
+}
+if (cmd === "remove") delete servers[name];
+else if (cmd === "check") process.exit(name in servers ? 0 : 1);
+else if (cmd === "set") {
+  const entry = { type: "remote", url };
+  if (header) entry.headers = { Authorization: header };
+  servers[name] = entry;
+} else throw new Error("unknown json command");
+fs.mkdirSync(path.dirname(file), { recursive: true });
+const tmp = file + ".tmp";
+fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+fs.chmodSync(tmp, 0o600);
+fs.renameSync(tmp, file);
+JS
+}
+
+json_helper() {
+  if command -v python3 >/dev/null 2>&1; then json_helper_py "$@"; return; fi
+  if command -v node >/dev/null 2>&1; then json_helper_node "$@"; return; fi
+  die "python3 or node is required to manage OpenCode's JSON config"
+}
+
+codex_config() { echo "${CODEX_HOME:-$HOME/.codex}/config.toml"; }
+
+codex_config_py() {
+  python3 - "$@" <<'PY'
+import os, sys
+cmd, path = sys.argv[1], sys.argv[2]
+url = sys.argv[3] if len(sys.argv) > 3 else ""
+keyenv = sys.argv[4] if len(sys.argv) > 4 else ""
+lines = []
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines(True)
+out = []
+skip = False
+for line in lines:
+    stripped = line.strip()
+    if stripped.startswith("["):
+        skip = stripped == "[mcp_servers.ciaj]"
+    if not skip:
+        out.append(line)
+if cmd == "set":
+    def quote(v): return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if out and not out[-1].endswith("\n"): out[-1] += "\n"
+    if out and out[-1].strip() != "": out.append("\n")
+    out.append("[mcp_servers.ciaj]\n")
+    out.append("url = " + quote(url) + "\n")
+    if keyenv: out.append("bearer_token_env_var = " + quote(keyenv) + "\n")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(out)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+}
+
+codex_config_node() {
+  node - "$@" <<'JS'
+const fs = require("fs"), path = require("path");
+const [cmd, file, url = "", keyenv = ""] = process.argv.slice(2);
+let lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split(/(?<=
+)/) : [];
+const out = [];
+let skip = false;
+for (const line of lines) {
+  const trimmed = line.trim();
+  if (trimmed.startsWith("[")) skip = trimmed === "[mcp_servers.ciaj]";
+  if (!skip) out.push(line);
+}
+if (cmd === "set") {
+  const quote = v => JSON.stringify(String(v));
+  if (out.length && !out[out.length-1].endsWith("
+")) out[out.length-1] += "
+";
+  if (out.length && out[out.length-1].trim() !== "") out.push("
+");
+  out.push("[mcp_servers.ciaj]
+");
+  out.push("url = " + quote(url) + "
+");
+  if (keyenv) out.push("bearer_token_env_var = " + quote(keyenv) + "
+");
+}
+fs.mkdirSync(path.dirname(file), { recursive: true });
+const tmp = file + ".tmp";
+fs.writeFileSync(tmp, out.join(""), { mode: 0o600 });
+fs.chmodSync(tmp, 0o600);
+fs.renameSync(tmp, file);
+JS
+}
+
+codex_config_edit() {
+  if command -v python3 >/dev/null 2>&1; then codex_config_py "$@"; return; fi
+  if command -v node >/dev/null 2>&1; then codex_config_node "$@"; return; fi
+  die "python3 or node is required to manage Codex's config.toml"
+}
+
+codex_set() {
+  local url="$1" key="$2" keyenv=""
+  [ -n "$key" ] && keyenv="CIAJ_API_KEY"
+  codex_config_edit set "$(codex_config)" "$url" "$keyenv"
+}
+codex_remove() { codex_config_edit remove "$(codex_config)"; }
+codex_check() {
+  local cfg; cfg="$(codex_config)"
+  [ -f "$cfg" ] && grep -q '^\[mcp_servers\.ciaj\]$' "$cfg"
+}
+
+opencode_config() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/opencode.json"; }
+
+opencode_remove() {
+  local cfg; cfg="$(opencode_config)"
+  if [ -f "$cfg" ]; then json_helper remove "$cfg" ciaj; fi
+}
+opencode_set() {
+  local url="$1" header="$2"
+  # OpenCode 2.x config shape, verified by `opencode mcp add` in 2.6.4.
+  json_helper set "$(opencode_config)" ciaj "$url" "$header"
+}
+opencode_check() {
+  local cfg; cfg="$(opencode_config)"
+  [ -f "$cfg" ] && json_helper check "$cfg" ciaj
+}
+
+# Copy the thin skill into each client's native skills directory.
+install_skill() {
+  local dest="$1"
+  if ! find_skill; then warn "thin skill file not found; skipping skill install"; return 1; fi
+  mkdir -p "$dest"
+  cp "$SKILL_FILE" "$dest/SKILL.md"
+  chmod 644 "$dest/SKILL.md"
+  ok "skill installed: $dest/SKILL.md"
+}
+remove_skill() {
+  local dest="$1"
+  if [ -f "$dest/SKILL.md" ]; then rm -f "$dest/SKILL.md"; rmdir "$dest" 2>/dev/null || true; ok "skill removed: $dest"; fi
+}
+
+yaml_skills_dir_for() {
+  case "$1" in
+    claude) echo "$HOME/.claude/skills/ciaj" ;;
+    codex) echo "$HOME/.codex/skills/ciaj" ;;
+    opencode) echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills/ciaj" ;;
+  esac
+}
+
+client_installed() {
+  case "$1" in
+    claude) command -v claude >/dev/null 2>&1 ;;
+    codex) command -v codex >/dev/null 2>&1 ;;
+    opencode) command -v opencode >/dev/null 2>&1 ;;
+  esac
+}
+
+# Register one client. $1 client, $2 url, $3 key (empty for local no-auth).
+register_client() {
+  local client="$1" url="$2" key="$3" header=""
+  if [ -n "$key" ]; then header="Authorization: Bearer $key"; fi
+  case "$client" in
+    claude)
+      if ! client_installed claude; then info "claude not found; skipping"; return 0; fi
+      claude mcp remove -s user ciaj </dev/null >/dev/null 2>&1 || true
+      if [ -n "$key" ]; then
+        claude mcp add --transport http --scope user ciaj "$url" --header "$header" </dev/null >/dev/null
+      else
+        claude mcp add --transport http --scope user ciaj "$url" </dev/null >/dev/null
+      fi
+      chmod 600 "$HOME/.claude.json" 2>/dev/null || true
+      ok "claude: registered ciaj ($url)$( [ -n "$key" ] && echo ' with bearer auth' || echo ' (local dev, no auth)')"
+      ;;
+    codex)
+      if ! client_installed codex; then info "codex not found; skipping"; return 0; fi
+      codex_set "$url" "$key"
+      if [ -n "$key" ]; then
+        ok "codex: registered ciaj ($url), bearer from \$CIAJ_API_KEY"
+      else
+        ok "codex: registered ciaj ($url) (local dev, no auth)"
+      fi
+      ;;
+    opencode)
+      if ! client_installed opencode; then info "opencode not found; skipping"; return 0; fi
+      opencode_set "$url" "$header"
+      ok "opencode: registered ciaj ($url)$( [ -n "$key" ] && echo ' with bearer auth' || echo ' (local dev, no auth)')"
+      ;;
+    *) die "unknown client: $client" ;;
+  esac
+}
+
+unregister_client() {
+  local client="$1"
+  case "$client" in
+    claude)
+      if client_installed claude; then claude mcp remove -s user ciaj </dev/null >/dev/null 2>&1 || true; ok "claude: removed ciaj"; fi ;;
+    codex)
+      if [ -f "$(codex_config)" ]; then codex_remove; ok "codex: removed ciaj"; fi ;;
+    opencode)
+      if [ -f "$(opencode_config)" ]; then opencode_remove; ok "opencode: removed ciaj"; fi ;;
+  esac
+}
+
+client_registered() {
+  local client="$1"
+  case "$client" in
+    claude)
+      client_installed claude || return 2
+      claude mcp get ciaj >/dev/null 2>&1 ;;
+    codex)
+      client_installed codex || return 2
+      codex_check ;;
+    opencode)
+      client_installed opencode || return 2
+      opencode_check ;;
+  esac
+}
+
+read_key() {
+  KEY="${CIAJ_API_KEY:-}"
+  if [ -n "$KEY" ]; then return 0; fi
+  if [ -n "$KEY_FILE" ] && [ -f "$KEY_FILE" ]; then KEY="$(tr -d '\r\n' < "$KEY_FILE")"; return 0; fi
+  if [ -r /dev/tty ]; then
+    local p
+    if ! read -r -s -p "CIAJ API key: " p < /dev/tty; then die "no API key provided"; fi
+    echo >&2
+    KEY="$p"
+    return 0
+  fi
+  die "production install needs CIAJ_API_KEY, --key-file, or an interactive terminal"
+}
+
+save_key() {
+  [ -n "$KEY" ] || return 0
+  if [ "$SAVE_KEY" != "1" ]; then return 0; fi
+  mkdir -p "$(dirname "$KEY_FILE")"
+  chmod 700 "$(dirname "$KEY_FILE")" 2>/dev/null || true
+  umask 077
+  printf '%s\n' "$KEY" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+  ok "key saved 0600: $KEY_FILE"
+}
+
+check_endpoint() {
+  local url="$1" key="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    CIAJ_CHECK_URL="$url" CIAJ_CHECK_KEY="$key" python3 - <<'PY'
+import json, os, sys, urllib.request, urllib.error
+url = os.environ["CIAJ_CHECK_URL"]; key = os.environ.get("CIAJ_CHECK_KEY", "")
+body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode()
+headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+if key: headers["Authorization"] = "Bearer " + key
+req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.loads(r.read())
+except urllib.error.HTTPError as e:
+    print(f"HTTP {e.code}: {e.read().decode('utf-8','replace')[:300]}", file=sys.stderr); sys.exit(1)
+except Exception as e:
+    print(str(e), file=sys.stderr); sys.exit(1)
+tools = data.get("result", {}).get("tools")
+if not isinstance(tools, list):
+    print("MCP tools/list did not return a tools list", file=sys.stderr); sys.exit(1)
+print(f"tools={len(tools)}: " + ", ".join(t.get("name", "?") for t in tools))
+PY
+    return
+  fi
+  if command -v node >/dev/null 2>&1; then
+    CIAJ_CHECK_URL="$url" CIAJ_CHECK_KEY="$key" node - <<'JS'
+const url = process.env.CIAJ_CHECK_URL, key = process.env.CIAJ_CHECK_KEY || "";
+const headers = { "Content-Type": "application/json", "Accept": "application/json, text/event-stream" };
+if (key) headers.Authorization = "Bearer " + key;
+fetch(url, { method: "POST", headers, body: JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/list",params:{}}) })
+  .then(async r => { const text = await r.text(); if (!r.ok) throw new Error(`HTTP ${r.status}: ${text.slice(0,300)}`); const d = JSON.parse(text); const t = d.result?.tools; if (!Array.isArray(t)) throw new Error("no tools list"); console.log(`tools=${t.length}: ` + t.map(x=>x.name).join(", ")); })
+  .catch(e => { console.error(e.message || String(e)); process.exit(1); });
+JS
+    return
+  fi
+  die "python3 or node is required for endpoint verification"
+}
+
+# --- commands ---------------------------------------------------------------
+
+cmd_install() {
+  local url="$URL" key=""
+  if [ "$LOCAL" = "1" ]; then
+    [ -n "$url" ] || url="$DEFAULT_LOCAL_URL"
+    key=""
+  else
+    [ -n "$url" ] || die "production install requires --url https://host/mcp or --server https://host (or --local)"
+    case "$url" in
+      http://localhost:*|http://127.0.0.1:*|http://\[::1\]:*)
+        if [ "$ALLOW_INSECURE_LOCAL" != "1" ]; then
+          die "refusing http:// URL for production auth; use --local for local dev or https://"
+        fi ;;
+      https://*) ;;
+      *) die "production MCP URL must be https:// (or use --local)" ;;
+    esac
+    read_key
+    [ -n "$KEY" ] || die "empty API key"
+    key="$KEY"
+    save_key
+  fi
+
+  local enabled_clients=() c
+  for c in ${CLIENTS//,/ }; do
+    client_installed "$c" && enabled_clients+=("$c") || info "$c not found; skipping"
+  done
+  [ "${#enabled_clients[@]}" -gt 0 ] || die "no supported client found (claude, codex, opencode)"
+
+  for c in "${enabled_clients[@]}"; do
+    register_client "$c" "$url" "$key"
+    if [ "$NO_SKILL" != "1" ]; then install_skill "$(yaml_skills_dir_for "$c")"; fi
+  done
+  command -v opencode >/dev/null 2>&1 && opencode reload >/dev/null 2>&1 || true
+
+  echo
+  info "verifying endpoint $url"
+  if check_endpoint "$url" "$key"; then
+    ok "MCP endpoint reachable and tools/list answered"
+  else
+    warn "endpoint check failed; configs are installed, but check server URL/auth/network"
+    return 1
+  fi
+  if [ -n "$key" ] && [ "$LOCAL" != "1" ]; then
+    echo
+    info "Codex reads its bearer from the CIAJ_API_KEY environment variable. Add this to your shell profile if not already set:"
+    echo "  export CIAJ_API_KEY=\"\$(cat '$KEY_FILE')\""
+    info "Claude Code and OpenCode already have the header in their user-only config files."
+  fi
+}
+
+cmd_doctor() {
+  local url="$URL" key="" failures=0 c
+  [ "$LOCAL" = "1" ] && { [ -n "$url" ] || url="$DEFAULT_LOCAL_URL"; }
+  if [ "$LOCAL" != "1" ]; then
+    [ -n "$url" ] || die "doctor needs --url/--server or --local"
+    if [ -n "${CIAJ_API_KEY:-}" ]; then key="$CIAJ_API_KEY"; elif [ -f "$KEY_FILE" ]; then key="$(tr -d '\r\n' < "$KEY_FILE")"; fi
+    if [ -z "$key" ] && [ "$(printf '%s' "$url" | grep -qE '^https?://(localhost|127\.0\.0\.1|\[::1\])(:|/)' && echo yes)" = yes ]; then
+      : # local URL explicit without key is allowed; endpoint check will tell
+    fi
+  fi
+  for c in ${CLIENTS//,/ }; do
+    if ! client_installed "$c"; then info "$c: not installed"; continue; fi
+    if client_registered "$c"; then ok "$c: MCP server ciaj registered"; else warn "$c: MCP server ciaj NOT registered"; failures=$((failures+1)); fi
+    local sd; sd="$(yaml_skills_dir_for "$c")"
+    if [ -f "$sd/SKILL.md" ]; then ok "$c: skill installed ($sd/SKILL.md)"; else warn "$c: skill missing ($sd/SKILL.md)"; failures=$((failures+1)); fi
+  done
+  if [ -z "$url" ]; then
+    warn "no MCP URL provided (use --local, --url, or --server); skipping endpoint check"
+  else
+    if [ -z "$key" ] && [ "$LOCAL" != "1" ] && [ -z "${CIAJ_DEV_AUTH_BYPASS_CHECK:-}" ]; then
+      case "$url" in
+        http://localhost:*|http://127.0.0.1:*|http://\[::1\]:*) ;;
+        *) warn "no API key found for endpoint check ($KEY_FILE or CIAJ_API_KEY); skipping"; return "$failures" ;;
+      esac
+    fi
+    info "checking endpoint $url"
+    if check_endpoint "$url" "$key"; then ok "endpoint tools/list OK"; else warn "endpoint tools/list failed"; failures=$((failures+1)); fi
+  fi
+  [ "$failures" -eq 0 ] && ok "doctor: all checks passed" || warn "doctor: $failures check(s) failed"
+  return "$failures"
+}
+
+cmd_uninstall() {
+  local c
+  for c in ${CLIENTS//,/ }; do
+    unregister_client "$c"
+    if [ "$NO_SKILL" != "1" ]; then remove_skill "$(yaml_skills_dir_for "$c")"; fi
+  done
+  if [ "$KEEP_KEY" != "1" ] && [ -f "$KEY_FILE" ]; then rm -f "$KEY_FILE"; ok "removed saved key file $KEY_FILE"; fi
+  command -v opencode >/dev/null 2>&1 && opencode reload >/dev/null 2>&1 || true
+}
+
+cmd_login() {
+  [ -n "$SERVER" ] || die "login requires --server https://host (e.g. http://localhost:9227 for local auth)"
+  case "$SERVER" in http://*|https://*) ;; *) die "--server must start with http:// or https://" ;; esac
+  local base="${SERVER%/}"
+  local email="$EMAIL" password
+  if [ -z "$email" ]; then
+    if [ -r /dev/tty ]; then read -r -p "CIAJ email: " email < /dev/tty; else IFS= read -r email; fi
+  fi
+  [ -n "$email" ] || die "email required"
+  if [ "$PASSWORD_STDIN" = "1" ]; then
+    IFS= read -r password || true
+  elif [ -r /dev/tty ] && [ -t 0 ]; then
+    read -r -s -p "CIAJ password: " password < /dev/tty; echo >&2
+  elif [ -r /dev/tty ]; then
+    read -r -s -p "CIAJ password: " password < /dev/tty; echo >&2
+  else
+    IFS= read -r password || true
+  fi
+  [ -n "$password" ] || die "password required"
+  command -v curl >/dev/null 2>&1 || die "curl is required for login"
+
+  local tmp; tmp="$(mktemp -d "${TMPDIR:-/tmp}/ciaj-tools.XXXXXX")"
+  chmod 700 "$tmp"
+  local jar="$tmp/cookies"; : > "$jar"; chmod 600 "$jar"
+  trap 'rm -rf "$tmp"' RETURN
+  local code
+  code="$(curl -sS -o "$tmp/login.out" -w '%{http_code}' -c "$jar" \
+    --data-urlencode "username=$email" --data-urlencode "password=$password" \
+    "$base/api/v1/auth/jwt/login" || true)"
+  if [ "$code" != "204" ]; then
+    local msg; msg="$(head -c 300 "$tmp/login.out" 2>/dev/null || true)"
+    die "login failed (HTTP ${code:-?}) ${msg}"
+  fi
+  case "$KEY_NAME" in
+    ""|*[!A-Za-z0-9._-]*) die "--key-name may only contain letters, numbers, dot, underscore and hyphen" ;;
+  esac
+  local body
+  body="{\"name\":\"$KEY_NAME\",\"scopes\":[\"mcp:access\",\"mcp:write\",\"backtest:read\",\"backtest:write\",\"analytics:read\",\"strategy:read\",\"strategy:write\",\"research:write\"],\"expires_in_days\":90}"
+  code="$(curl -sS -o "$tmp/key.json" -w '%{http_code}' -b "$jar" -H 'Content-Type: application/json' \
+    -d "$body" "$base/api/v1/api-keys" || true)"
+  [ "$code" = "201" ] || die "API key creation failed (HTTP ${code:-?}): $(head -c 300 "$tmp/key.json" 2>/dev/null || true)"
+  local raw
+  raw="$(tr -d '\r\n' < "$tmp/key.json" | sed -n 's/.*"raw_key"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [ -n "$raw" ] || die "could not parse raw_key from API response"
+  KEY="$raw"
+  save_key
+  if [ "$NO_INSTALL" = "1" ]; then
+    info "API key created and saved 0600: $KEY_FILE"
+    return 0
+  fi
+  [ -n "$URL" ] || URL="$base/mcp"
+  LOCAL=0
+  cmd_install
+}
+
+# --- parse ------------------------------------------------------------------
+CMD="${1:-}"; [ -n "$CMD" ] && shift || { usage; exit 2; }
+case "$CMD" in -h|--help|help) usage; exit 0 ;; esac
+
+LOCAL=0; URL=""; SERVER=""; KEY_FILE="$DEFAULT_KEY_FILE"; KEY=""; CLIENTS="${CIAJ_TOOLS_CLIENTS:-claude,codex,opencode}"
+EMAIL=""; PASSWORD_STDIN=0; KEY_NAME="ciaj-tools"; NO_SKILL=0; SAVE_KEY=1; KEEP_KEY=0; NO_INSTALL=0; ALLOW_INSECURE_LOCAL=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --local) LOCAL=1 ;;
+    --url) shift; [ $# -gt 0 ] || die "--url needs a value"; URL="$1" ;;
+    --server) shift; [ $# -gt 0 ] || die "--server needs a value"; SERVER="$1" ;;
+    --key-file) shift; [ $# -gt 0 ] || die "--key-file needs a value"; KEY_FILE="$1" ;;
+    --client) shift; [ $# -gt 0 ] || die "--client needs a value"; CLIENTS="$1" ;;
+    --email) shift; [ $# -gt 0 ] || die "--email needs a value"; EMAIL="$1" ;;
+    --password-stdin) PASSWORD_STDIN=1 ;;
+    --key-name) shift; [ $# -gt 0 ] || die "--key-name needs a value"; KEY_NAME="$1" ;;
+    --no-skill) NO_SKILL=1 ;;
+    --no-install) NO_INSTALL=1 ;;
+    --keep-key) KEEP_KEY=1 ;;
+    --allow-insecure-local) ALLOW_INSECURE_LOCAL=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+if [ -n "$SERVER" ]; then
+  base="${SERVER%/}"
+  case "$base" in */mcp) URL="$base" ;; *) URL="$base/mcp" ;; esac
+fi
+if [ "$CMD" = "login" ] && [ -n "$SERVER" ] && [ -z "$URL" ]; then URL="${SERVER%/}/mcp"; fi
+
+case "$CMD" in
+  install|rotate) cmd_install ;;
+  doctor) cmd_doctor ;;
+  uninstall) cmd_uninstall ;;
+  login) cmd_login ;;
+  *) die "unknown command: $CMD (try --help)" ;;
+esac
